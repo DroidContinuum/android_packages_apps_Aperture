@@ -14,7 +14,6 @@ pluginManagement {
         }
         mavenCentral()
         gradlePluginPortal()
-        maven("https://raw.githubusercontent.com/lineage-next/gradle-generatebp/v1.33/.m2")
     }
 }
 
@@ -27,6 +26,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "Aperture"
+rootProject.name = "ApertureCamera"
 include(":app")
-include(":lens_launcher")

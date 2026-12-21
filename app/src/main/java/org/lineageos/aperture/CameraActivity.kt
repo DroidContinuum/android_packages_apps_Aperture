@@ -12,9 +12,12 @@ import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.graphics.BitmapFactory
 import android.graphics.Color
+import android.graphics.ImageFormat
 import android.graphics.Rect
 import android.graphics.drawable.AnimatedVectorDrawable
 import android.graphics.drawable.ColorDrawable
+import android.hardware.camera2.CameraExtensionCharacteristics
+import android.hardware.camera2.CameraManager
 import android.icu.text.DecimalFormat
 import android.net.Uri
 import android.os.Build
@@ -74,13 +77,17 @@ import coil3.request.fallback
 import coil3.size.Scale
 import coil3.video.VideoFrameDecoder
 import com.google.android.material.snackbar.Snackbar
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.guava.await
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.lineageos.aperture.ext.camera2CameraControl
 import org.lineageos.aperture.ext.flashMode
 import org.lineageos.aperture.ext.mapToRange
@@ -177,6 +184,15 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
     private val settingsButton by lazy { findViewById<Button>(R.id.settingsButton) }
     private val shutterButton by lazy { findViewById<ImageButton>(R.id.shutterButton) }
     private val timerButton by lazy { findViewById<Button>(R.id.timerButton) }
+    private val portraitButton by lazy { findViewById<Button>(R.id.portraitButton) }
+    private var portrait = false
+    private val topResumed = MutableStateFlow(false)
+    private val mayUseCamera get() = topResumed.value &&
+        lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) && !isFinishing
+    private val megapixelsButton by lazy { findViewById<Button>(R.id.megapixelsButton) }
+    private var capturePanel: CapturePanel? = null
+    private var manualPhoto: Pair<CameraConfiguration.Photo, LensMode>? = null
+    private val slowMotionButton by lazy { findViewById<Button>(R.id.slowMotionButton) }
     private val videoFrameRateButton by lazy { findViewById<Button>(R.id.videoFrameRateButton) }
     private val videoQualityButton by lazy { findViewById<Button>(R.id.videoQualityButton) }
     private val videoRecordingStateButton by lazy { findViewById<ImageButton>(R.id.videoRecordingStateButton) }
@@ -430,9 +446,23 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         }
 
         // Set secondary top bar button callbacks
-        aspectRatioButton.setOnClickListener { viewModel.cyclePhotoAspectRatio() }
+        aspectRatioButton.setOnClickListener {
+            manualPhoto = null
+            viewModel.cyclePhotoAspectRatio()
+        }
         videoQualityButton.setOnClickListener { viewModel.cycleVideoQuality() }
-        videoFrameRateButton.setOnClickListener { viewModel.cycleVideoFrameRate() }
+        videoQualityButton.setOnLongClickListener {
+            chooseCaptureMode(exactVideo = true)
+            true
+        }
+        portraitButton.setOnClickListener {
+            portrait = !portrait
+            updatePortraitButton()
+            if (portrait) Toast.makeText(this, R.string.capture_portrait_notice, Toast.LENGTH_SHORT).show()
+        }
+        megapixelsButton.setOnClickListener { chooseCaptureMode() }
+        slowMotionButton.setOnClickListener { chooseCaptureMode(slowMotion = true) }
+        videoFrameRateButton.setOnClickListener { chooseCaptureMode() }
         videoDynamicRangeButton.setOnClickListener { viewModel.cycleVideoDynamicRange() }
         effectButton.setOnClickListener { viewModel.cycleExtensionMode() }
         gridButton.setOnClickListener { viewModel.cycleGridMode() }
@@ -535,7 +565,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
 
             startTimerAndRun {
                 when (viewModel.cameraMode.value) {
-                    CameraMode.PHOTO -> viewModel.takePhoto()
+                    CameraMode.PHOTO -> viewModel.takePhoto(portrait && portraitButton.isVisible)
                     CameraMode.VIDEO -> viewModel.captureVideo()
                     else -> {}
                 }
@@ -632,6 +662,185 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         }
     }
 
+    private fun slowMotionModes(config: CameraConfiguration): List<LensMode> {
+        if (config !is CameraConfiguration.Video || viewModel.inSingleCaptureMode.value ||
+            config.videoDynamicRange != org.lineageos.aperture.models.VideoDynamicRange.SDR
+        ) return emptyList()
+        // Offer every eligible resolution on the active lens, even from UHD preview.
+        return config.camera.lensModes.fastModes
+            .map { it.copy(slowMotion = true) }
+            .filter { it.fps > it.playbackFps && it.fps % it.playbackFps == 0 }
+            .distinctBy { it.size to it.fps }
+            .sortedWith(compareByDescending<LensMode> { it.size.height }.thenBy { it.fps })
+    }
+
+    private fun updatePortraitButton() {
+        portraitButton.setText(if (portrait) R.string.capture_portrait_on else R.string.capture_portrait)
+        val tint = if (portrait) android.content.res.ColorStateList.valueOf(Color.rgb(255, 207, 88))
+            else getColorStateList(R.color.secondary_bar_button_icon)
+        portraitButton.setTextColor(tint)
+        portraitButton.compoundDrawableTintList = tint
+    }
+
+    private fun chooseCaptureMode(slowMotion: Boolean = false, exactVideo: Boolean = false) {
+        val config = viewModel.cameraConfiguration.replayCache.lastOrNull() ?: return
+        if (viewModel.cameraState.value != CameraState.IDLE || capturePanel != null) return
+        val camera = config.camera
+        val options = mutableListOf<Pair<String, () -> Unit>>()
+        val title = if (exactVideo) {
+            if (config !is CameraConfiguration.Video || viewModel.inSingleCaptureMode.value ||
+                config.videoDynamicRange != VideoDynamicRange.SDR) return
+            camera.lensModes.recordingModes.forEach { mode ->
+                options += (mode.label to { openCapturePanel(camera.cameraId, mode) })
+            }
+            getString(R.string.capture_choose_video)
+        } else if (slowMotion) {
+            slowMotionModes(config).forEach { mode ->
+                options += (mode.label to { openCapturePanel(camera.cameraId, mode) })
+            }
+            getString(R.string.capture_slow_motion)
+        } else when (config) {
+            is CameraConfiguration.Video -> {
+                val quality = config.videoQuality
+                val rates = camera.supportedVideoQualities[quality]?.supportedFrameRates.orEmpty()
+                rates.sorted().forEach { rate ->
+                    options += ("${rate.value} FPS  ·  ${videoQualityButton.text}" to {
+                        viewModel.selectVideoFrameRate(rate)
+                    })
+                }
+                if (!viewModel.inSingleCaptureMode.value &&
+                    config.videoDynamicRange == org.lineageos.aperture.models.VideoDynamicRange.SDR) {
+                    camera.highSpeedModes[quality].orEmpty().filter { mode ->
+                        rates.none { it.value == mode.fps }
+                    }.forEach { mode ->
+                        options += (mode.label to { openCapturePanel(camera.cameraId, mode) })
+                    }
+                }
+                "Video frame rate  ·  ${videoQualityButton.text}"
+            }
+            is CameraConfiguration.Photo -> {
+                if (config.photoOutputFormat != PhotoOutputFormat.JPEG) {
+                    Toast.makeText(this, "Choose JPEG to select a photo size", Toast.LENGTH_SHORT).show()
+                    return
+                }
+                val choices = config.camera.lensModes.photoChoices(effectPhotoSizes(config))
+                options += (getString(R.string.capture_auto_size) to {
+                    manualPhoto = null
+                    bindCameraUseCases(config)
+                })
+                choices.forEach { mode ->
+                    options += (mode.label to {
+                        manualPhoto = config to mode
+                        bindCameraUseCases(config)
+                    })
+                }
+                getString(R.string.capture_choose_photo)
+            }
+            else -> return
+        }
+        if (options.isEmpty()) return
+        com.google.android.material.dialog.MaterialAlertDialogBuilder(
+            this, R.style.Theme_SettingsLib_AlertDialog
+        )
+            .setTitle(title)
+            .setItems(options.map { it.first }.toTypedArray()) { _, i ->
+                if (viewModel.cameraConfiguration.replayCache.lastOrNull() == config) options[i].second()
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .create()
+            .apply {
+                // Keep a tall list inside the cutout-safe area. Otherwise a hidden
+                // status bar can offset touch targets from the visible rows.
+                window?.let { w ->
+                    w.attributes = w.attributes.apply {
+                        layoutInDisplayCutoutMode =
+                            android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_NEVER
+                    }
+                }
+                show()
+            }
+    }
+
+    // Null means unrestricted. An unavailable extension must never fall back
+    // to a list of unsupported full-resolution JPEGs.
+    private fun effectPhotoSizes(config: CameraConfiguration.Photo): Set<android.util.Size>? {
+        // CameraX extension IDs differ from the platform constants.
+        val effect = when (config.extensionMode) {
+            ExtensionMode.NONE -> return null
+            ExtensionMode.HDR -> CameraExtensionCharacteristics.EXTENSION_HDR
+            ExtensionMode.NIGHT -> CameraExtensionCharacteristics.EXTENSION_NIGHT
+            ExtensionMode.AUTO -> CameraExtensionCharacteristics.EXTENSION_AUTOMATIC
+            ExtensionMode.BOKEH -> CameraExtensionCharacteristics.EXTENSION_BOKEH
+            ExtensionMode.FACE_RETOUCH -> CameraExtensionCharacteristics.EXTENSION_FACE_RETOUCH
+            else -> return emptySet()
+        }
+        return runCatching {
+            getSystemService(CameraManager::class.java)
+                .getCameraExtensionCharacteristics(config.camera.cameraId)
+                .getExtensionSupportedSizes(effect, ImageFormat.JPEG)
+                .toSet()
+        }.getOrDefault(emptySet())
+    }
+
+    private fun openCapturePanel(id: String, mode: LensMode) {
+        if (capturePanel != null || viewModel.cameraState.value != CameraState.IDLE) return
+        val audio = mode.video && !mode.highSpeed && viewModel.videoMicMode.value &&
+            checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) ==
+                android.content.pm.PackageManager.PERMISSION_GRANTED
+        val panel = CapturePanel(this, id, mode, audio)
+        capturePanel = panel
+        panel.setOnDismissListener {
+            capturePanel = null
+            if (mayUseCamera) {
+                viewModel.cameraConfiguration.replayCache.lastOrNull()?.let(::bindCameraUseCases)
+            }
+        }
+        viewModel.cameraController.unbind()
+        panel.show()
+    }
+
+    override fun onTopResumedActivityChanged(isTopResumedActivity: Boolean) {
+        super.onTopResumedActivityChanged(isTopResumedActivity)
+        topResumed.value = isTopResumedActivity
+        if (!isTopResumedActivity) releaseCamera()
+    }
+
+    override fun onPause() {
+        super.onPause()
+        if (topResumed.value) releaseCamera()
+    }
+
+    private fun releaseCamera() {
+        // Also applies to multi-window, where a visible activity can stay resumed.
+        capturePanel?.dismiss()
+        if (countDownView.cancelCountDown()) viewModel.cameraState.value = CameraState.IDLE
+        val state = viewModel.cameraState.value
+        if (state == CameraState.IDLE) releaseIdleCamera()
+        if (state.isRecordingVideo) viewModel.captureVideo()
+    }
+
+    private fun releaseIdleCamera() {
+        viewModel.cameraController.unbind()
+        viewModel.clearSessionEffect()
+    }
+
+    // Bound handoff time when another client (or our previous pipeline) is closing.
+    internal suspend fun awaitCameraRelease(id: String) {
+        val manager = getSystemService(CameraManager::class.java) ?: return
+        val available = CompletableDeferred<Unit>()
+        val callback = object : CameraManager.AvailabilityCallback() {
+            override fun onCameraAvailable(cameraId: String) {
+                if (cameraId == id) available.complete(Unit)
+            }
+        }
+        manager.registerAvailabilityCallback(mainExecutor, callback)
+        try {
+            withTimeoutOrNull(CAMERA_HANDOFF_TIMEOUT_MS) { available.await() }
+        } finally {
+            manager.unregisterAvailabilityCallback(callback)
+        }
+    }
+
     override fun onDestroy() {
         // Detach CameraController from ScreenFlashView
         screenFlashView.setController(null)
@@ -707,8 +916,33 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         }
 
         launch {
-            viewModel.cameraConfiguration.collectLatest { cameraConfiguration ->
-                bindCameraUseCases(cameraConfiguration)
+            lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                topResumed.collectLatest { active ->
+                    if (!active) return@collectLatest
+                    var entering = true
+                    viewModel.cameraConfiguration.collectLatest bind@{ config ->
+                        if (capturePanel != null) return@bind
+                        if (entering) awaitCameraRelease(config.camera.cameraId)
+                        viewModel.cameraState.first { it == CameraState.IDLE }
+                        if (!mayUseCamera || capturePanel != null) return@bind
+                        entering = false
+
+                        // This picker selects JPEG outputs. RAW is fixed by the sensor.
+                        megapixelsButton.isVisible = config is CameraConfiguration.Photo &&
+                            config.photoOutputFormat == PhotoOutputFormat.JPEG &&
+                            !viewModel.inSingleCaptureMode.value
+                        // Native bokeh is already in the effect cycle when a ROM offers it.
+                        portraitButton.isVisible = config is CameraConfiguration.Photo &&
+                            config.photoOutputFormat == PhotoOutputFormat.JPEG &&
+                            config.extensionMode == ExtensionMode.NONE &&
+                            !config.camera.supportsExtensionMode(ExtensionMode.BOKEH) &&
+                            !viewModel.inSingleCaptureMode.value
+                        if (!portraitButton.isVisible) portrait = false
+                        updatePortraitButton()
+                        slowMotionButton.isVisible = slowMotionModes(config).isNotEmpty()
+                        bindCameraUseCases(config)
+                    }
+                }
             }
         }
 
@@ -782,7 +1016,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                         it.cause
                     )
 
-                    if (!lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                    if (!mayUseCamera) {
                         return@collect
                     }
 
@@ -795,14 +1029,10 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                     }
 
                     when (it.code) {
-                        CameraXCameraState.ERROR_MAX_CAMERAS_IN_USE -> {
-                            // No way to fix it without user action, bail out
-                            showToast(R.string.error_max_cameras_in_use)
-                            finish()
-                        }
-
+                        CameraXCameraState.ERROR_MAX_CAMERAS_IN_USE,
                         CameraXCameraState.ERROR_CAMERA_IN_USE -> {
-                            // No way to fix it without user action, bail out
+                            // CameraX retries recoverable contention when a lens becomes free.
+                            if (it.type == CameraXCameraState.ErrorType.RECOVERABLE) return@collect
                             showToast(R.string.error_camera_in_use)
                             finish()
                         }
@@ -813,7 +1043,12 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                         }
 
                         CameraXCameraState.ERROR_STREAM_CONFIG -> {
-                            // CameraX use case misconfiguration, no way to recover
+                            // A busy extensions proxy can reject an otherwise valid stream.
+                            // Retry once with the regular camera on the same lens.
+                            if (viewModel.clearSessionEffect()) {
+                                showToast(R.string.capture_extension_busy)
+                                return@collect
+                            }
                             showToast(R.string.error_stream_config)
                             finish()
                         }
@@ -874,7 +1109,15 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                 // Update secondary bar buttons
                 timerButton.isEnabled = cameraState == CameraState.IDLE
                 aspectRatioButton.isEnabled = cameraState == CameraState.IDLE
+                if (!mayUseCamera) {
+                    // Finish an in-flight JPEG before yielding its session.
+                    if (cameraState == CameraState.IDLE) releaseIdleCamera()
+                    if (cameraState.isRecordingVideo) viewModel.captureVideo()
+                }
                 effectButton.isEnabled = cameraState == CameraState.IDLE
+                portraitButton.isEnabled = cameraState == CameraState.IDLE
+                slowMotionButton.isEnabled = cameraState == CameraState.IDLE
+                megapixelsButton.isEnabled = cameraState == CameraState.IDLE
                 settingsButton.isEnabled = cameraState == CameraState.IDLE
 
                 lensSelectorLayout.setCameraState(cameraState)
@@ -1186,8 +1429,8 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                 effectButton.setCompoundDrawablesWithIntrinsicBounds(
                     0,
                     when (photoEffect) {
-                        ExtensionMode.NONE -> R.drawable.ic_blur_off
-                        ExtensionMode.BOKEH -> R.drawable.ic_effect_bokeh
+                        ExtensionMode.NONE -> R.drawable.ic_hdr_off
+                        ExtensionMode.BOKEH -> R.drawable.ic_portrait_frame
                         ExtensionMode.HDR -> R.drawable.ic_hdr_on
                         ExtensionMode.NIGHT -> R.drawable.ic_clear_night
                         ExtensionMode.FACE_RETOUCH -> R.drawable.ic_face_retouching_natural
@@ -1472,8 +1715,14 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
      * Rebind cameraProvider use cases
      */
     private fun bindCameraUseCases(cameraConfiguration: CameraConfiguration) {
-        require(viewModel.cameraState.value == CameraState.IDLE) {
-            "Trying to rebind camera while camera is not in IDLE state"
+        if (!mayUseCamera || capturePanel != null || !viewModel.canRestartCamera()) return
+
+        if (manualPhoto?.first != cameraConfiguration) manualPhoto = null
+        val selected = manualPhoto?.second
+        megapixelsButton.text = selected?.label?.substringBefore(" MP") ?: "MP"
+        if (cameraConfiguration is CameraConfiguration.Photo) {
+            aspectRatioButton.text = selected?.aspect ?:
+                if (cameraConfiguration.photoAspectRatio == AspectRatio.RATIO_4_3) "4:3" else "16:9"
         }
 
         // Show blurred preview
@@ -1535,21 +1784,32 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                     PhotoOutputFormat.RAW_JPEG -> ImageCapture.OUTPUT_FORMAT_RAW_JPEG
                 }
 
+                val ratio = when (selected?.aspect) {
+                    "16:9" -> AspectRatio.RATIO_16_9
+                    "4:3" -> AspectRatio.RATIO_4_3
+                    else -> cameraConfiguration.photoAspectRatio
+                }
                 viewModel.cameraController.imageCaptureResolutionSelector =
                     ResolutionSelector.Builder()
                         .setAspectRatioStrategy(
                             AspectRatioStrategy(
-                                cameraConfiguration.photoAspectRatio,
+                                ratio,
                                 AspectRatioStrategy.FALLBACK_RULE_AUTO,
                             )
                         )
                         .setAllowedResolutionMode(
-                            if (cameraConfiguration.enableHighResolution) {
+                            if (cameraConfiguration.enableHighResolution ||
+                                selected != null && cameraConfiguration.extensionMode == ExtensionMode.NONE) {
                                 ResolutionSelector.PREFER_HIGHER_RESOLUTION_OVER_CAPTURE_RATE
                             } else {
                                 ResolutionSelector.PREFER_CAPTURE_RATE_OVER_HIGHER_RESOLUTION
                             }
                         )
+                        .apply {
+                            if (selected != null) {
+                                setResolutionFilter { sizes, _ -> sizes.filter { it == selected.size } }
+                            }
+                        }
                         .build()
 
                 CameraController.IMAGE_CAPTURE
@@ -1628,11 +1888,28 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         viewModel.cameraController.setEnabledUseCases(cameraUseCases)
 
         // Bind camera controller to lifecycle
-        viewModel.cameraController.bindToLifecycle(this)
+        try {
+            viewModel.cameraController.bindToLifecycle(this)
+        } catch (e: IllegalArgumentException) {
+            // Some odd aspect ratios cannot bind with a CameraX preview.
+            // Allow exact Camera2 only without an active photo extension.
+            if (selected == null || cameraConfiguration !is CameraConfiguration.Photo) throw e
+            manualPhoto = null
+            if (cameraConfiguration.extensionMode == ExtensionMode.NONE) {
+                openCapturePanel(cameraConfiguration.camera.cameraId, selected)
+            } else {
+                Toast.makeText(this, "Size unavailable for this effect", Toast.LENGTH_SHORT).show()
+                bindCameraUseCases(cameraConfiguration)
+            }
+            return
+        }
 
         // Wait for camera to be ready
         lifecycleScope.launch {
             viewModel.cameraController.initializationFuture.await()
+            if (!mayUseCamera || capturePanel != null ||
+                viewModel.cameraConfiguration.replayCache.lastOrNull() != cameraConfiguration
+            ) return@launch
 
             val camera2CameraControl = viewModel.cameraController.camera2CameraControl ?: run {
                 Log.wtf(LOG_TAG, "Camera2CameraControl not available even with camera ready?")
@@ -2085,6 +2362,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
     companion object {
         private val LOG_TAG = CameraActivity::class.simpleName!!
 
+        private const val CAMERA_HANDOFF_TIMEOUT_MS = 500L
         private const val MSG_HIDE_ZOOM_SLIDER = 0
         private const val MSG_HIDE_FOCUS_RING = 1
         private const val MSG_HIDE_EXPOSURE_SLIDER = 2

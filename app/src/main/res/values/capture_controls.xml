@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<resources>
+    <string name="capture_title" translatable="false">Aperture Camera</string>
+    <string name="capture_extension_busy">Photo effect unavailable. Using a regular photo for this session.</string>
+    <string name="capture_auto_size">Auto</string>
+    <string name="capture_portrait">Portrait</string>
+    <string name="capture_portrait_on">Portrait on</string>
+    <string name="capture_portrait_notice">Saves a separate blurred copy when a person is detected</string>
+    <string name="capture_no_person">No clear person and background. Original saved.</string>
+    <string name="capture_portrait_error">Portrait processing failed. Original saved.</string>
+    <string name="capture_portrait_saved">Original and portrait saved</string>
+    <string name="capture_slow_motion">Slo-mo</string>
+    <string name="capture_choose_video">Video resolution and frame rate</string>
+    <string name="capture_choose_photo">Choose photo resolution</string>
+    <string name="capture_mp" translatable="false">MP</string>
+</resources>

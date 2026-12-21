@@ -5,6 +5,7 @@
 
 package org.lineageos.aperture.models
 
+import android.graphics.ImageFormat
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraMetadata
 import android.os.Build
@@ -19,9 +20,11 @@ import androidx.camera.core.ExperimentalZeroShutterLag
 import androidx.camera.core.ImageCapture
 import androidx.camera.extensions.ExtensionsManager
 import androidx.camera.video.Quality
+import androidx.camera.video.QualitySelector
 import androidx.camera.video.Recorder
 import androidx.core.util.toClosedRange
 import androidx.lifecycle.asFlow
+import org.lineageos.aperture.LensModes
 import org.lineageos.aperture.ext.getSupportedModes
 import org.lineageos.aperture.repositories.OverlaysRepository
 import java.util.SortedMap
@@ -74,13 +77,33 @@ class Camera private constructor(
 
     private val imageCaptureCapabilities = ImageCapture.getImageCaptureCapabilities(cameraInfo)
 
-    val supportedPhotoOutputFormats = imageCaptureCapabilities.supportedOutputFormats.map {
+    // Older camera providers can advertise RAW with only remosaic dimensions
+    // in the sensor metadata. DngCreator aborts on a differently sized buffer.
+    private fun supportsDng(): Boolean {
+        val map = camera2CameraInfo.getCameraCharacteristic(
+            CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP
+        ) ?: return false
+        val sizes = map.getOutputSizes(ImageFormat.RAW_SENSOR) ?: return false
+        val pixels = camera2CameraInfo.getCameraCharacteristic(
+            CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE
+        ) ?: return false
+        val raw = camera2CameraInfo.getCameraCharacteristic(
+            CameraCharacteristics.SENSOR_INFO_PRE_CORRECTION_ACTIVE_ARRAY_SIZE
+        ) ?: return false
+        return sizes.isNotEmpty() && sizes.all {
+            it == pixels || (it.width == raw.width() && it.height == raw.height())
+        }
+    }
+
+    private val dngSupported by lazy { supportsDng() }
+
+    val supportedPhotoOutputFormats = imageCaptureCapabilities.supportedOutputFormats.mapNotNull {
         when (it) {
             ImageCapture.OUTPUT_FORMAT_JPEG -> PhotoOutputFormat.JPEG
             ImageCapture.OUTPUT_FORMAT_JPEG_ULTRA_HDR -> PhotoOutputFormat.JPEG_ULTRA_HDR
-            ImageCapture.OUTPUT_FORMAT_RAW -> PhotoOutputFormat.RAW
-            ImageCapture.OUTPUT_FORMAT_RAW_JPEG -> PhotoOutputFormat.RAW_JPEG
-            else -> error("Unknown CameraX output format $it")
+            ImageCapture.OUTPUT_FORMAT_RAW -> PhotoOutputFormat.RAW.takeIf { dngSupported }
+            ImageCapture.OUTPUT_FORMAT_RAW_JPEG -> PhotoOutputFormat.RAW_JPEG.takeIf { dngSupported }
+            else -> null
         }
     }
 
@@ -98,24 +121,33 @@ class Camera private constructor(
         videoCapabilities.getSupportedQualities(it.dynamicRange)
     }
 
-    val supportedVideoQualities =
-        videoQualityForDynamicRanges.values.flatten().toSet().associateWith {
-            VideoQualityInfo(
-                it,
-                supportedVideoFrameRates.toMutableSet().apply {
-                    additionalVideoFrameRates[it].orEmpty().forEach { (frameRate, remove) ->
-                        if (remove) {
-                            remove(frameRate)
-                        } else {
-                            add(frameRate)
-                        }
-                    }
-                }.toSet(),
-                videoQualityForDynamicRanges.entries.filter { dynamicRangeToQualities ->
-                    dynamicRangeToQualities.value.contains(it)
-                }.map { dynamicRangeToQualities -> dynamicRangeToQualities.key }.toSet()
-            )
+    internal val lensModes = LensModes(
+        cameraId,
+        camera2CameraInfo.getCameraCharacteristic(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP),
+        camera2CameraInfo.getCameraCharacteristic(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)
+            ?.contains(CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_CONSTRAINED_HIGH_SPEED_VIDEO) == true,
+        camera2CameraInfo.getCameraCharacteristic(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+            .orEmpty().filter { it.lower == it.upper }.map { it.upper }.toSet(),
+    )
+
+    private val videoSizes = videoQualityForDynamicRanges.values.flatten().toSet().associateWith {
+        QualitySelector.getResolution(cameraInfo, it)
+    }
+
+    internal val highSpeedModes = videoSizes.mapValues { (_, size) ->
+        lensModes.fastModes.filter { it.size == size }
+    }
+
+    val supportedVideoQualities = videoSizes.mapNotNull { (quality, size) ->
+        val rates = supportedVideoFrameRates.filterTo(linkedSetOf()) { rate ->
+            additionalVideoFrameRates[quality]?.get(rate) != true &&
+                lensModes.regularPresets.any { it.size == size && it.fps == rate.value }
         }
+        if (rates.isEmpty()) return@mapNotNull null
+        quality to VideoQualityInfo(
+            quality, rates, videoQualityForDynamicRanges.filterValues { quality in it }.keys
+        )
+    }.toMap()
 
     val supportedVideoStabilizationModes = buildList {
         add(VideoStabilizationMode.OFF)

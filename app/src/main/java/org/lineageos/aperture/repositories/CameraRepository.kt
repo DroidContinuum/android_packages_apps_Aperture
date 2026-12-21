@@ -7,6 +7,7 @@ package org.lineageos.aperture.repositories
 
 import android.Manifest
 import android.content.Context
+import android.hardware.camera2.CameraCharacteristics
 import androidx.camera.camera2.interop.Camera2CameraInfo
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.CameraInfo
@@ -114,6 +115,16 @@ class CameraRepository(
 
     private fun CameraInfo.isInternalCameraAllowed(): Boolean {
         val camera2CameraInfo = Camera2CameraInfo.from(this)
+
+        // Some ROMs enumerate system-only sensors as normal cameras. The HAL
+        // keeps the flag on private portrait pairs and mono sensors, but removes
+        // it from each usable lens, including telephoto and selfie ultrawide.
+        val caps = camera2CameraInfo.getCameraCharacteristic(
+            CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES
+        )
+        if (caps != null && CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_SYSTEM_CAMERA in caps) {
+            return false
+        }
 
         return when (camera2CameraInfo.cameraId) {
             in mainCameraIds -> true

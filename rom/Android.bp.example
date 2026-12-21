@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copy alongside a signed, aligned release APK when the product opts into the standalone camera.
+android_app_import {
+    name: "ApertureCamera",
+    apk: "ApertureCamera.apk",
+    presigned: true,
+    preprocessed: true,
+    product_specific: true,
+    optional_uses_libs: [
+        "androidx.camera.extensions.impl",
+        "androidx.window.extensions",
+        "androidx.window.sidecar",
+    ],
+}

@@ -13,16 +13,7 @@ runs:
 
     - name: Build with Gradle
       shell: bash
-      run: ./gradlew assembleDebug
-
-    - name: Generate Android.bp
-      shell: bash
-      run: |
-        ./gradlew app:generateBp
-        if [[ ! -z $(git status -s) ]]; then
-          git status
-          exit -1
-        fi
+      run: ./gradlew :app:assembleDebug :app:assembleRelease
 
     - uses: actions/upload-artifact@v7
       with:

@@ -17,6 +17,7 @@ import android.os.Build
 import android.os.PowerManager
 import android.util.Log
 import android.view.OrientationEventListener
+import android.widget.Toast
 import androidx.camera.core.AspectRatio
 import androidx.camera.core.ExperimentalZeroShutterLag
 import androidx.camera.core.ImageCapture
@@ -57,6 +58,10 @@ import kotlinx.coroutines.flow.runningFold
 import kotlinx.coroutines.flow.shareIn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import org.lineageos.aperture.Portrait
+import org.lineageos.aperture.R
 import kotlinx.coroutines.sync.Mutex
 import org.lineageos.aperture.ext.applicationContext
 import org.lineageos.aperture.ext.broadcastReceiverFlow
@@ -71,6 +76,7 @@ import org.lineageos.aperture.ext.thermalStatusFlow
 import org.lineageos.aperture.models.Camera
 import org.lineageos.aperture.models.CameraConfiguration
 import org.lineageos.aperture.models.CameraFacing
+import org.lineageos.aperture.models.FrameRate
 import org.lineageos.aperture.models.CameraMode
 import org.lineageos.aperture.models.CameraState
 import org.lineageos.aperture.models.ColorCorrectionAberrationMode
@@ -181,6 +187,9 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
      */
     val inSingleCaptureMode = MutableStateFlow(false)
 
+    // A camera extension holds the device-wide proxy. Only reopen one after
+    // an explicit selection in this foreground session.
+    private var sessionEffect = ExtensionMode.NONE
     private val _cameraConfiguration = MutableStateFlow<CameraConfiguration?>(null)
     val cameraConfiguration = _cameraConfiguration
         .filterNotNull()
@@ -657,7 +666,7 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
         .stateIn(
             scope = viewModelScope,
             started = SharingStarted.WhileSubscribed(),
-            initialValue = preferencesRepository.photoEffect.value,
+            initialValue = sessionEffect,
         )
 
     /**
@@ -670,6 +679,8 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
         photoCaptureMode,
     ) { cameraConfiguration, cameraMode, photoCaptureMode ->
         cameraMode == CameraMode.PHOTO &&
+                cameraConfiguration is CameraConfiguration.Photo &&
+                cameraConfiguration.photoOutputFormat == PhotoOutputFormat.JPEG &&
                 photoCaptureMode != ImageCapture.CAPTURE_MODE_ZERO_SHUTTER_LAG &&
                 cameraConfiguration.camera.supportedExtensionModes.size > 1
     }
@@ -735,7 +746,8 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
                     cameraConfiguration.videoQuality
                 ] ?: error("Video quality not supported")
 
-                videoQualityInfo.supportedFrameRates.size > 1
+                val fast = cameraConfiguration.camera.highSpeedModes[cameraConfiguration.videoQuality]
+                videoQualityInfo.supportedFrameRates.size + fast.orEmpty().size > 1
             }
 
             else -> false
@@ -1024,7 +1036,7 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
         )
     }
 
-    fun takePhoto() {
+    fun takePhoto(portrait: Boolean = false) {
         // Bail out if a photo is already being taken
         if (cameraState.value == CameraState.TAKING_PHOTO) {
             return
@@ -1092,6 +1104,9 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
                 if (!inSingleCaptureMode.value) {
                     output.savedUri?.let {
                         mediaRepository.broadcastNewPicture(it)
+                        if (portrait && imageOutputFormat == ImageCapture.OUTPUT_FORMAT_JPEG) {
+                            savePortrait(it)
+                        }
                     }
                 }
 
@@ -1152,6 +1167,29 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
                 ContextCompat.getMainExecutor(applicationContext),
                 onImageSavedCallback,
             )
+        }
+    }
+
+    private val portraitLock = kotlinx.coroutines.sync.Mutex()
+
+    private fun savePortrait(uri: android.net.Uri) {
+        viewModelScope.launch {
+            val message = try {
+                val copy = withContext(Dispatchers.IO) {
+                    // Avoid parallel full-resolution decodes on rapid shutter presses.
+                    portraitLock.withLock { Portrait.saveCopy(applicationContext, uri) }
+                }
+                if (copy != null) {
+                    mediaRepository.broadcastNewPicture(copy)
+                    R.string.capture_portrait_saved
+                } else R.string.capture_no_person
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(LOG_TAG, "Could not save portrait copy", e)
+                R.string.capture_portrait_error
+            }
+            Toast.makeText(applicationContext, message, Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -1383,6 +1421,15 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
         }
     }
 
+    fun clearSessionEffect(): Boolean {
+        sessionEffect = ExtensionMode.NONE
+        val photo = _cameraConfiguration.value as? CameraConfiguration.Photo ?: return false
+        if (photo.extensionMode == ExtensionMode.NONE) return false
+        return updateConfiguration<CameraConfiguration.Photo> {
+            it.copy(extensionMode = ExtensionMode.NONE)
+        }
+    }
+
     /**
      * Cycle the extension mode.
      */
@@ -1393,7 +1440,7 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
                 cameraConfiguration.extensionMode
             ) ?: error("No extension mode supported by the camera")
 
-            preferencesRepository.photoEffect.value = extensionMode
+            sessionEffect = extensionMode
 
             cameraConfiguration.copy(
                 extensionMode = extensionMode,
@@ -1439,7 +1486,7 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
 
             val videoFrameRate = cameraConfiguration.videoFrameRate.takeIf {
                 videoQualityInfo.supportedFrameRates.contains(it)
-            } ?: videoQualityInfo.supportedFrameRates.firstOrNull()
+            } ?: videoQualityInfo.defaultFrameRate()
 
             val videoDynamicRange = cameraConfiguration.videoDynamicRange.takeIf {
                 videoQualityInfo.supportedDynamicRanges.contains(it)
@@ -1459,7 +1506,7 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
     /**
      * Cycle the video frame rate.
      */
-    fun cycleVideoFrameRate() =
+    fun selectVideoFrameRate(requested: FrameRate) =
         updateConfiguration<CameraConfiguration.Video> { cameraConfiguration ->
             val videoQualityInfo = cameraConfiguration.camera.supportedVideoQualities[
                 cameraConfiguration.videoQuality
@@ -1467,9 +1514,8 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
                 "Camera ${cameraConfiguration.camera.cameraId} does not support video quality ${cameraConfiguration.videoQuality}"
             )
 
-            val videoFrameRate = videoQualityInfo.supportedFrameRates.toList().sorted().next(
-                cameraConfiguration.videoFrameRate
-            )
+            val videoFrameRate = requested.takeIf { it in videoQualityInfo.supportedFrameRates }
+                ?: cameraConfiguration.videoFrameRate
 
             preferencesRepository.videoFrameRate.value = videoFrameRate
 
@@ -1647,46 +1693,38 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
         cameraMode: CameraMode,
     ) = when (cameraMode) {
         CameraMode.PHOTO -> {
-            // Enable ZSL when requested by the user and supported by the camera
-            val photoCaptureMode = when (
-                val photoCaptureMode = preferencesRepository.photoCaptureMode.value
-            ) {
-                ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY -> when (
-                    preferencesRepository.enableZsl.value && camera.supportsZsl
-                ) {
-                    true -> ImageCapture.CAPTURE_MODE_ZERO_SHUTTER_LAG
-                    false -> ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY
-                }
-
-                else -> photoCaptureMode
-            }
-
-            val usePhotoJpegUltraHdr = preferencesRepository.usePhotoJpegUltraHdr.value
-            val enableRawImageCapture = preferencesRepository.enableRawImageCapture.value
-            val disableJpegWithRaw = preferencesRepository.disableJpegWithRaw.value
+            val formats = camera.supportedPhotoOutputFormats
+            val raw = preferencesRepository.enableRawImageCapture.value
+            val rawOnly = raw && preferencesRepository.disableJpegWithRaw.value
             val photoOutputFormat = when {
                 inSingleCaptureMode.value -> PhotoOutputFormat.JPEG
-
-                enableRawImageCapture
-                        && disableJpegWithRaw
-                        && camera.supportedPhotoOutputFormats.contains(
-                    PhotoOutputFormat.RAW
-                ) -> PhotoOutputFormat.RAW
-
-                enableRawImageCapture && camera.supportedPhotoOutputFormats.contains(
-                    PhotoOutputFormat.RAW_JPEG
-                ) -> PhotoOutputFormat.RAW_JPEG
-
-                usePhotoJpegUltraHdr && camera.supportedPhotoOutputFormats.contains(
-                    PhotoOutputFormat.JPEG_ULTRA_HDR
-                ) -> PhotoOutputFormat.JPEG_ULTRA_HDR
-
+                rawOnly && PhotoOutputFormat.RAW in formats -> PhotoOutputFormat.RAW
+                raw && PhotoOutputFormat.RAW_JPEG in formats -> PhotoOutputFormat.RAW_JPEG
+                preferencesRepository.usePhotoJpegUltraHdr.value &&
+                    PhotoOutputFormat.JPEG_ULTRA_HDR in formats -> PhotoOutputFormat.JPEG_ULTRA_HDR
                 else -> PhotoOutputFormat.JPEG
+            }
+
+            // ZSL reprocesses a regular preview frame. RAW needs a fresh sensor readout.
+            val requestedMode = preferencesRepository.photoCaptureMode.value
+            val photoCaptureMode = if (
+                requestedMode == ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY &&
+                photoOutputFormat == PhotoOutputFormat.JPEG &&
+                preferencesRepository.enableZsl.value && camera.supportsZsl
+            ) {
+                ImageCapture.CAPTURE_MODE_ZERO_SHUTTER_LAG
+            } else {
+                requestedMode
             }
 
             CameraConfiguration.Photo(
                 camera = camera,
-                extensionMode = preferencesRepository.photoEffect.value,
+                // Keep the effect across compatible lens changes within this session.
+                extensionMode = sessionEffect.takeIf {
+                    photoOutputFormat == PhotoOutputFormat.JPEG &&
+                        photoCaptureMode != ImageCapture.CAPTURE_MODE_ZERO_SHUTTER_LAG &&
+                        camera.supportsExtensionMode(it)
+                } ?: ExtensionMode.NONE,
                 camera2Options = buildPhotoCamera2Options(camera, photoCaptureMode),
                 photoCaptureMode = photoCaptureMode,
                 photoAspectRatio = preferencesRepository.photoAspectRatio.value,
@@ -1696,11 +1734,18 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
         }
 
         CameraMode.VIDEO -> {
-            val videoQuality = preferencesRepository.videoQuality.value.takeIf {
-                camera.supportedVideoQualities.contains(it)
-            } ?: camera.supportedVideoQualities.keys.firstOrNull() ?: error(
-                "Camera ${camera.cameraId} does not support any video quality"
-            )
+            val qualities = camera.supportedVideoQualities
+            val saved = preferencesRepository.videoQuality.value
+            val videoQuality = when {
+                // A saved choice wins when the new lens can actually record it.
+                saved in qualities && (saved != Quality.FHD ||
+                    FrameRate.FPS_30 in qualities.getValue(saved).supportedFrameRates) -> saved
+                FrameRate.FPS_30 in qualities[Quality.FHD]?.supportedFrameRates.orEmpty() -> Quality.FHD
+                Quality.HD in qualities -> Quality.HD
+                else -> qualities.keys.firstOrNull() ?: error(
+                    "Camera ${camera.cameraId} does not support any video quality"
+                )
+            }
 
             val videoQualityInfo = camera.supportedVideoQualities[videoQuality] ?: error(
                 "Camera ${camera.cameraId} does not support video quality $videoQuality"
@@ -1708,7 +1753,7 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
 
             val videoFrameRate = preferencesRepository.videoFrameRate.value.takeIf {
                 videoQualityInfo.supportedFrameRates.contains(it)
-            } ?: videoQualityInfo.supportedFrameRates.firstOrNull()
+            } ?: videoQualityInfo.defaultFrameRate()
 
             val videoDynamicRange = preferencesRepository.videoDynamicRange.value.takeIf {
                 videoQualityInfo.supportedDynamicRanges.contains(it)

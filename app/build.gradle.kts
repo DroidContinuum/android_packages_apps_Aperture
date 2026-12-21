@@ -4,12 +4,9 @@
  */
 
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
-import org.lineageos.generatebp.GenerateBpPluginExtension
-import org.lineageos.generatebp.models.Module
 
 plugins {
     alias(libs.plugins.android.application)
-    alias(libs.plugins.lineageos.generatebp)
 }
 
 android {
@@ -17,11 +14,12 @@ android {
     compileSdk = 37
 
     defaultConfig {
-        applicationId = "org.lineageos.aperture"
-        minSdk = 26
+        applicationId = "org.realmeatoll.aperture"
+        minSdk = 31
         targetSdk = 37
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "1.1"
+        ndk { abiFilters += "arm64-v8a" }
     }
 
     buildTypes {
@@ -41,10 +39,6 @@ android {
             )
         }
 
-        debug {
-            // Append .dev to package name so we won't conflict with AOSP build.
-            applicationIdSuffix = ".dev"
-        }
     }
 
     compileOptions {
@@ -64,6 +58,7 @@ kotlin {
 }
 
 dependencies {
+    implementation("com.google.mediapipe:tasks-vision:0.10.35")
     implementation(libs.androidx.activity.ktx)
     implementation(libs.androidx.appcompat)
     implementation(libs.androidx.camera.core)
@@ -87,36 +82,4 @@ dependencies {
     implementation(libs.kotlinx.coroutines.guava)
     implementation(libs.zxing.core)
     implementation(libs.zxing.cpp.android)
-}
-
-configure<GenerateBpPluginExtension> {
-    targetSdk.set(android.defaultConfig.targetSdk!!)
-    minSdk.set(android.defaultConfig.minSdk!!)
-    versionCode.set(android.defaultConfig.versionCode!!)
-    versionName.set(android.defaultConfig.versionName!!)
-    availableInAOSP.set { module: Module ->
-        when {
-            module.group == "androidx.core" -> {
-                // We provide our own core-backported-fixes
-                module.name != "core-backported-fixes"
-            }
-
-            module.group.startsWith("androidx") -> {
-                // We provide our own androidx.{camera,media3}
-                !module.group.startsWith("androidx.camera") &&
-                        !module.group.startsWith("androidx.media3")
-            }
-
-            module.group.startsWith("org.jetbrains") -> {
-                // We provide our own atomicfu
-                !module.name.startsWith("atomicfu")
-            }
-
-            module.group == "com.google.android.material" -> true
-            module.group == "com.google.auto.value" -> true
-            module.group == "com.google.guava" -> true
-            module.group == "javax.inject" -> true
-            else -> false
-        }
-    }
 }

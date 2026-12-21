@@ -7,6 +7,8 @@ package org.lineageos.aperture.models
 
 enum class FrameRate(val value: Int) {
     FPS_24(24),
+    FPS_27(27),
+    FPS_28(28),
     FPS_30(30),
     FPS_60(60),
     FPS_120(120);

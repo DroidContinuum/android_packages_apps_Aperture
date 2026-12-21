@@ -8,7 +8,6 @@ package org.lineageos.aperture.repositories
 import android.content.Context
 import androidx.camera.core.AspectRatio
 import androidx.camera.core.ImageCapture
-import androidx.camera.extensions.ExtensionMode
 import androidx.camera.video.Quality
 import androidx.core.content.edit
 import androidx.preference.PreferenceManager
@@ -203,22 +202,6 @@ class PreferencesRepository(
                 FlashMode.SCREEN -> "screen"
             }
         },
-    ).asPreferenceHolder()
-
-    /**
-     * Desired [ExtensionMode] for photos.
-     */
-    val photoEffect = enumPreference(
-        key = "photo_effect",
-        defaultValue = ExtensionMode.NONE,
-        enumToPreferenceValue = mapOf(
-            ExtensionMode.NONE to "none",
-            ExtensionMode.BOKEH to "bokeh",
-            ExtensionMode.HDR to "hdr",
-            ExtensionMode.NIGHT to "night",
-            ExtensionMode.FACE_RETOUCH to "face_retouch",
-            ExtensionMode.AUTO to "auto",
-        ),
     ).asPreferenceHolder()
 
     /**
